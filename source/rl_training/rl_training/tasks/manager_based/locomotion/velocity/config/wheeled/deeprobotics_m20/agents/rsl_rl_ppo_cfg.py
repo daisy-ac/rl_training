@@ -12,7 +12,7 @@ from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, R
 class DeeproboticsM20RoughPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24
     max_iterations = 20000
-    save_interval = 100
+    save_interval = 5000
     experiment_name = "deeprobotics_m20_rough"
     empirical_normalization = False
     clip_actions = 100
@@ -46,3 +46,8 @@ class DeeproboticsM20FlatPPORunnerCfg(DeeproboticsM20RoughPPORunnerCfg):
 
         self.max_iterations = 5000
         self.experiment_name = "deeprobotics_m20_flat"
+
+
+@configclass
+class DeeproboticsM20RoughTeacherPPORunnerCfg(DeeproboticsM20RoughPPORunnerCfg):
+    experiment_name = "deeprobotics_m20_rough_teacher"
