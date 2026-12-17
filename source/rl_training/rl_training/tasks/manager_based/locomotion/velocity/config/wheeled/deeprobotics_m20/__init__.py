@@ -43,3 +43,35 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:DeeproboticsM20RoughTeacherPPORunnerCfg",
     },
 )
+
+gym.register(
+    id="Rough-Deeprobotics-M20-Stair-Teacher-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.teacher_stair_env_cfg:"
+            "DeeproboticsM20StairTeacherEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:"
+            "DeeproboticsM20StairTeacherPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="Rough-Deeprobotics-M20-Stair-Clearance-Teacher-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.teacher_stair_env_cfg:"
+            "DeeproboticsM20StairClearanceTeacherEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:"
+            "DeeproboticsM20StairClearanceTeacherPPORunnerCfg"
+        ),
+    },
+)

@@ -1446,3 +1446,297 @@ def bad_orientation_penalty(
     asset: RigidObject = env.scene[asset_cfg.name]
     bad = (asset.data.projected_gravity_b[:, 2] > 0) | (asset.data.projected_gravity_b[:, :2].abs() > 0.7).any(-1)
     return bad.float()
+
+def terrain_adaptive_wheel_clearance(
+    env: ManagerBasedRLEnv,
+    command_name: str = "base_velocity",
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(
+        "robot", body_names=".*_wheel"
+    ),
+    sensor_cfg: SceneEntityCfg = SceneEntityCfg(
+        "height_scanner"
+    ),
+    wheel_radius: float = 0.09,
+    clearance_margin: float = 0.02,
+    min_step_height: float = 0.03,
+    max_lift_height: float = 0.15,
+    lookahead_min: float = 0.10,
+    lookahead_max: float = 0.30,
+    lateral_half_width: float = 0.10,
+    support_back: float = 0.15,
+    std: float = 0.04,
+    min_forward_cmd: float = 0.20,
+) -> torch.Tensor:
+    """Reward terrain-adaptive wheel clearance before ascending steps.
+
+    The reward is computed independently for each wheel using
+    local terrain heights from the privileged height scanner.
+
+    It is inactive on flat terrain, descending stairs, and
+    non-forward velocity commands.
+
+    Returns:
+        Reward tensor of shape (num_envs,).
+    """
+
+    # ==================================================
+    # 1. Obtain robot, sensor and command data
+    # ==================================================
+
+    asset: Articulation = env.scene[asset_cfg.name]
+    sensor: RayCaster = env.scene[sensor_cfg.name]
+
+    # [N, 4, 3]
+    wheel_pos_w = asset.data.body_pos_w[
+        :, asset_cfg.body_ids, :
+    ]
+
+    # [N, 187, 3]
+    ray_hits_w = sensor.data.ray_hits_w
+
+    # [N, 3]
+    command = env.command_manager.get_command(command_name)
+
+    num_envs = wheel_pos_w.shape[0]
+    num_wheels = wheel_pos_w.shape[1]
+    num_rays = ray_hits_w.shape[1]
+
+    # ==================================================
+    # 2. Filter invalid terrain ray hits
+    # ==================================================
+
+    # [N, 187]
+    valid_rays = torch.isfinite(ray_hits_w).all(dim=-1)
+
+    # Replace invalid coordinates before coordinate transforms.
+    safe_ray_hits_w = torch.where(
+        valid_rays.unsqueeze(-1),
+        ray_hits_w,
+        torch.zeros_like(ray_hits_w),
+    )
+
+    # ==================================================
+    # 3. Express terrain points relative to each wheel
+    # ==================================================
+
+    # [N, 4, 187, 3]
+    relative_pos_w = (
+        safe_ray_hits_w.unsqueeze(1)
+        - wheel_pos_w.unsqueeze(2)
+    )
+
+    # Use yaw-only orientation so that terrain regions
+    # remain horizontal even when the robot pitches or rolls.
+    robot_yaw_quat = yaw_quat(asset.data.root_quat_w)
+
+    # [N, 4, 187, 4]
+    expanded_quat = robot_yaw_quat[
+        :, None, None, :
+    ].expand(
+        num_envs,
+        num_wheels,
+        num_rays,
+        4,
+    )
+
+    # Transform world-relative vectors into the robot's
+    # yaw-aligned coordinate frame.
+    relative_pos_b = quat_apply_inverse(
+        expanded_quat.reshape(-1, 4),
+        relative_pos_w.reshape(-1, 3),
+    ).reshape(
+        num_envs,
+        num_wheels,
+        num_rays,
+        3,
+    )
+
+    dx = relative_pos_b[..., 0]
+    dy = relative_pos_b[..., 1]
+
+    # World-frame terrain heights: [N, 1, 187]
+    terrain_z = safe_ray_hits_w[:, None, :, 2]
+
+    valid = valid_rays[:, None, :]
+
+    # ==================================================
+    # 4. Define support and lookahead regions
+    # ==================================================
+
+    lateral_mask = torch.abs(dy) <= lateral_half_width
+
+    # Terrain underneath and slightly behind each wheel.
+    support_mask = (
+        (dx >= -support_back)
+        & (dx <= 0.0)
+        & lateral_mask
+        & valid
+    )
+
+    # Terrain ahead of each wheel.
+    ahead_mask = (
+        (dx >= lookahead_min)
+        & (dx <= lookahead_max)
+        & lateral_mask
+        & valid
+    )
+
+    # Check whether both regions contain valid terrain samples.
+    support_valid = support_mask.any(dim=-1)
+    ahead_valid = ahead_mask.any(dim=-1)
+
+    terrain_valid = support_valid & ahead_valid
+
+    # ==================================================
+    # 5. Estimate support and upcoming terrain heights
+    # ==================================================
+
+    # Mean support height.
+    support_count = support_mask.sum(dim=-1).clamp(min=1)
+
+    support_height = torch.where(
+        support_mask,
+        terrain_z,
+        0.0,
+    ).sum(dim=-1) / support_count
+
+    # Maximum upcoming terrain height.
+    ahead_height = torch.where(
+        ahead_mask,
+        terrain_z,
+        -torch.inf,
+    ).amax(dim=-1)
+
+    # Prevent invalid values from entering reward computation.
+    ahead_height = torch.where(
+        terrain_valid,
+        ahead_height,
+        support_height,
+    )
+
+    # [N, 4]
+    step_height = ahead_height - support_height
+
+    # ==================================================
+    # 6. Detect ascending terrain
+    # ==================================================
+
+    ascending_mask = (
+        (step_height > min_step_height)
+        & terrain_valid
+    )
+
+    # Only activate for forward velocity commands.
+    forward_cmd_mask = (
+        command[:, 0] > min_forward_cmd
+    ).unsqueeze(-1)
+
+    active_mask = ascending_mask & forward_cmd_mask
+
+    # ==================================================
+    # 7. Compute terrain-adaptive wheel target height
+    # ==================================================
+
+    desired_lift = torch.clamp(
+        step_height + clearance_margin,
+        min=0.0,
+        max=max_lift_height,
+    )
+
+    # Target wheel axle height in world coordinates.
+    target_wheel_z = (
+        support_height
+        + wheel_radius
+        + desired_lift
+    )
+
+    actual_wheel_z = wheel_pos_w[..., 2]
+
+    # ==================================================
+    # 8. Exponential wheel-height tracking reward
+    # ==================================================
+
+    height_error = actual_wheel_z - target_wheel_z
+
+    wheel_reward = torch.exp(
+        -torch.square(height_error) / (std ** 2)
+    )
+
+    wheel_reward = torch.where(
+        active_mask,
+        wheel_reward,
+        torch.zeros_like(wheel_reward),
+    )
+
+    # ==================================================
+    # 9. Forward-progress gate
+    # ==================================================
+
+    forward_velocity = asset.data.root_lin_vel_b[:, 0]
+
+    desired_forward_velocity = command[:, 0].clamp(min=0.1)
+
+    progress_gate = torch.clamp(
+        forward_velocity / desired_forward_velocity,
+        min=0.0,
+        max=1.0,
+    )
+
+    # Keep a small reward even when the robot is temporarily
+    # stationary, allowing it to learn recovery behavior.
+    progress_gate = 0.25 + 0.75 * progress_gate
+
+    # ==================================================
+    # 10. Aggregate four independent wheel rewards
+    # ==================================================
+
+    # reward = wheel_reward.mean(dim=-1)
+
+    # reward = reward * progress_gate
+
+    # return reward
+    reward = wheel_reward.mean(dim=-1)
+
+    reward = reward * progress_gate
+
+    # ==================================================
+    # Debug: inspect terrain-adaptive wheel clearance
+    # ==================================================
+
+    debug = False
+
+    if debug and env.num_envs == 1 and env.common_step_counter % 5 == 0:
+
+        # def to_list(x):
+        #     return x.detach().cpu().numpy().round(4).tolist()
+        def to_list(x):
+            x = x.detach().cpu()
+
+            if x.is_floating_point():
+                return x.numpy().round(4).tolist()
+
+            return x.tolist()
+        
+        print(
+            f"\n[Clearance Debug] "
+            f"step={env.common_step_counter}"
+        )
+
+        print("wheel_names:    ", [
+            asset.body_names[i] for i in asset_cfg.body_ids
+        ])
+
+        print("support_valid:  ", to_list(support_valid[0]))
+        print("ahead_valid:    ", to_list(ahead_valid[0]))
+        print("support_height: ", to_list(support_height[0]))
+        print("ahead_height:   ", to_list(ahead_height[0]))
+        print("step_height:    ", to_list(step_height[0]))
+        print("active_mask:    ", to_list(active_mask[0]))
+        print("target_wheel_z: ", to_list(target_wheel_z[0]))
+        print("actual_wheel_z: ", to_list(actual_wheel_z[0]))
+        print("wheel_reward:   ", to_list(wheel_reward[0]))
+        print("progress_gate:  ", to_list(progress_gate[0]))
+        print("forward_vel:    ", to_list(forward_velocity[0]))
+        print("total_reward:   ", to_list(reward[0]))
+
+    return reward

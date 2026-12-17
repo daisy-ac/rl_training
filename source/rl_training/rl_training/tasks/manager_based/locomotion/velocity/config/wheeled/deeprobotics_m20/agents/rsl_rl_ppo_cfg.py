@@ -51,3 +51,19 @@ class DeeproboticsM20FlatPPORunnerCfg(DeeproboticsM20RoughPPORunnerCfg):
 @configclass
 class DeeproboticsM20RoughTeacherPPORunnerCfg(DeeproboticsM20RoughPPORunnerCfg):
     experiment_name = "deeprobotics_m20_rough_teacher"
+
+@configclass
+class DeeproboticsM20StairTeacherPPORunnerCfg(
+    DeeproboticsM20RoughTeacherPPORunnerCfg
+):
+    """PPO runner for stair-specific teacher fine-tuning."""
+
+    experiment_name = "deeprobotics_m20_stair_teacher"
+    max_iterations = 10000
+    save_interval = 1000
+
+@configclass
+class DeeproboticsM20StairClearanceTeacherPPORunnerCfg(
+    DeeproboticsM20StairTeacherPPORunnerCfg
+):
+    experiment_name = "deeprobotics_m20_stair_clearance_teacher"

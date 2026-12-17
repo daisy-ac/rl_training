@@ -38,6 +38,12 @@ parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy 
 parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
+parser.add_argument(
+    "--finetune_checkpoint",
+    type=str,
+    default=None,
+    help="Absolute path to a checkpoint for model-only fine-tuning.",
+)
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -156,6 +162,28 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
 
+    # Validate the fine-tuning checkpoint.
+    finetune_path = None
+
+    if args_cli.finetune_checkpoint is not None:
+
+        if agent_cfg.resume:
+            raise ValueError(
+                "--finetune_checkpoint and --resume "
+                "cannot be used together."
+            )
+
+        finetune_path = os.path.abspath(
+            os.path.expanduser(args_cli.finetune_checkpoint)
+        )
+
+        if not os.path.isfile(finetune_path):
+            raise FileNotFoundError(
+                f"Fine-tuning checkpoint not found: {finetune_path}"
+            )
+
+        print(f"[INFO]: Fine-tuning checkpoint: {finetune_path}")
+
     # save resume path before creating a new log_dir
     _algo_class_name = getattr(getattr(agent_cfg, "algorithm", None), "class_name", None)
     if agent_cfg.resume or _algo_class_name == "Distillation":
@@ -189,9 +217,39 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
     # load the checkpoint
-    if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
+    # if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
+    #     print(f"[INFO]: Loading model checkpoint from: {resume_path}")
+    #     # load previously trained model
+    #     runner.load(resume_path)
+    # Load checkpoint for fine-tuning or resume.
+    if finetune_path is not None:
+
+        print("[INFO]: Loading checkpoint for fine-tuning")
+        print(f"[INFO]: Checkpoint path: {finetune_path}")
+
+        runner.load(
+            finetune_path,
+            load_cfg={
+                "actor": True,
+                "critic": True,
+                "optimizer": False,
+                "iteration": False,
+                "rnd": False,
+            },
+            strict=True,
+            map_location=agent_cfg.device,
+        )
+
+        print("[INFO]: Actor and Critic weights loaded successfully.")
+        print("[INFO]: Optimizer state is not restored.")
+        print(
+            f"[INFO]: Starting learning iteration: "
+            f"{runner.current_learning_iteration}"
+        )
+
+    elif agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
+
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
-        # load previously trained model
         runner.load(resume_path)
 
     # dump the configuration into log-directory
