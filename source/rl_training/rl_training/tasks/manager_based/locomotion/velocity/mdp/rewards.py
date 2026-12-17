@@ -1752,6 +1752,7 @@ def get_upcoming_step_mask(
     lateral_half_width: float = 0.10,
     support_back: float = 0.15,
     min_forward_cmd: float = 0.20,
+    detect_descending: bool = True,
 ) -> torch.Tensor:
     """Detect upcoming ascending or descending terrain for each wheel."""
     asset: Articulation = env.scene[wheel_cfg.name]
@@ -1779,6 +1780,7 @@ def get_upcoming_step_mask(
         lateral_half_width,
         support_back,
         min_forward_cmd,
+        detect_descending,
     )
 
     step = env.common_step_counter
@@ -1914,10 +1916,13 @@ def get_upcoming_step_mask(
     ).unsqueeze(-1)
 
     # Relax joint penalties for both ascending and descending.
-    active_mask = (
-        (ascending_mask | descending_mask)
-        & forward_cmd_mask
-    )
+# Select ascending-only or bidirectional stair detection.
+    if detect_descending:
+        stair_mask = ascending_mask | descending_mask
+    else:
+        stair_mask = ascending_mask
+
+    active_mask = stair_mask & forward_cmd_mask   
 
     # Preserve the original per-step cache.
     env._step_mask_cache[cache_key] = active_mask
@@ -1944,6 +1949,11 @@ def terrain_adaptive_joint_pos_penalty(
     support_back: float = 0.15,
     min_forward_cmd: float = 0.20,
     stair_penalty_scale: float = 0.20,
+    detect_descending: bool = True,
+    use_original_height_gate: bool = False,
+    base_sensor_cfg: SceneEntityCfg | None = None,
+    terrain_height_threshold: float = 0.06,
+    high_terrain_penalty_scale: float = 0.1,
 ) -> torch.Tensor:
     """Relax joint position penalties before stair traversal."""
 
@@ -1964,6 +1974,7 @@ def terrain_adaptive_joint_pos_penalty(
         lateral_half_width=lateral_half_width,
         support_back=support_back,
         min_forward_cmd=min_forward_cmd,
+        detect_descending=detect_descending,
     )
 
     # ==================================================
@@ -2038,11 +2049,77 @@ def terrain_adaptive_joint_pos_penalty(
         - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
     )
 
+    # ==================================================
+    # Predictive per-leg joint penalty scale
+    # ==================================================
+
     penalty_scale = torch.where(
         joint_active_mask,
         torch.full_like(joint_error, stair_penalty_scale),
         torch.ones_like(joint_error),
     )
+
+    # ==================================================
+    # Optional original body-height gate
+    # ==================================================
+
+    if use_original_height_gate:
+
+        if base_sensor_cfg is None:
+            raise ValueError(
+                "base_sensor_cfg must be provided when "
+                "use_original_height_gate is True."
+            )
+
+        # Preserve the original M20 terrain-height estimation.
+        height_sensor: RayCaster = env.scene[
+            base_sensor_cfg.name
+        ]
+
+        ray_hits = height_sensor.data.ray_hits_w[..., 2]
+
+        valid_hits = (
+            torch.isfinite(ray_hits)
+            & (torch.abs(ray_hits) <= 1e6)
+        )
+
+        valid_count = torch.sum(valid_hits, dim=1)
+
+        safe_hits = torch.where(
+            valid_hits,
+            ray_hits,
+            torch.zeros_like(ray_hits),
+        )
+
+        terrain_height = (
+            torch.sum(safe_hits, dim=1)
+            / torch.clamp(valid_count, min=1)
+        )
+
+        terrain_height = (
+            terrain_height
+            - env.scene.env_origins[:, 2]
+        )
+
+        high_terrain = (
+            (terrain_height > terrain_height_threshold)
+            & (valid_count > 0)
+        )
+
+        # Preserve the original gate with higher priority.
+        # Do not multiply the two penalty scales.
+        penalty_scale = torch.where(
+            high_terrain.unsqueeze(-1),
+            torch.full_like(
+                penalty_scale,
+                high_terrain_penalty_scale,
+            ),
+            penalty_scale,
+        )
+
+    # ==================================================
+    # Compute joint position penalty
+    # ==================================================
 
     running_reward = torch.linalg.norm(
         joint_error * penalty_scale,

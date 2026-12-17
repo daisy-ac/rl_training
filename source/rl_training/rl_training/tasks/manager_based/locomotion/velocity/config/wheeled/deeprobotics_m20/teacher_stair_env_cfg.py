@@ -239,3 +239,16 @@ class DeeproboticsM20StairClearanceV3TeacherEnvCfg(
             # Retain 20% of the corresponding joint penalty
             # when an upcoming ascending or descending step is detected.
             params["stair_penalty_scale"] = 0.20
+            # Predictive stair detection.
+            params["detect_descending"] = True
+
+            # Optional original M20 body-height gate.
+            params["use_original_height_gate"] = False
+
+            params["base_sensor_cfg"] = SceneEntityCfg(
+                "height_scanner_base"
+            )
+
+            params["terrain_height_threshold"] = 0.06
+
+            params["high_terrain_penalty_scale"] = 0.1
