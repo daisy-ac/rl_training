@@ -139,3 +139,52 @@ class DeeproboticsM20StairClearanceTeacherEnvCfg(
                 "min_forward_cmd": 0.20,
             },
         )
+
+@configclass
+class DeeproboticsM20StairClearanceV2TeacherEnvCfg(
+    DeeproboticsM20StairClearanceTeacherEnvCfg
+):
+    def __post_init__(self):
+        super().__post_init__()
+
+        # ==================================================
+        # 1. Extend stair height range
+        # ==================================================
+
+        generator = self.scene.terrain.terrain_generator
+
+        for name in (
+            "pyramid_stairs",
+            "pyramid_stairs_inv",
+        ):
+            stairs = generator.sub_terrains[name]
+
+            stairs.step_height_range = (0.05, 0.23)
+
+            stairs.step_width = 0.30
+
+        self.scene.terrain.max_init_terrain_level = 2
+
+        # ==================================================
+        # 2. Extend forward velocity range
+        # ==================================================
+
+        cmd = self.commands.base_velocity
+
+        cmd.ranges.lin_vel_x = (0.3, 1.2)
+
+        cmd.ranges.lin_vel_y = (0.0, 0.0)
+
+        cmd.ranges.ang_vel_z = (0.0, 0.0)
+
+        # ==================================================
+        # 3. Adapt clearance reward to higher stairs
+        # ==================================================
+
+        params = self.rewards.terrain_adaptive_wheel_clearance.params
+
+        params["max_lift_height"] = 0.25
+
+        params["lookahead_max"] = 0.30
+
+        params["std"] = 0.08

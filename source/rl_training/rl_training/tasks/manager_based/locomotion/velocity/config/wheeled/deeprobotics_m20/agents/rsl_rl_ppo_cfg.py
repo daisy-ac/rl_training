@@ -67,3 +67,13 @@ class DeeproboticsM20StairClearanceTeacherPPORunnerCfg(
     DeeproboticsM20StairTeacherPPORunnerCfg
 ):
     experiment_name = "deeprobotics_m20_stair_clearance_teacher"
+
+@configclass
+class DeeproboticsM20StairClearanceV2TeacherPPORunnerCfg(
+    DeeproboticsM20StairClearanceTeacherPPORunnerCfg
+):
+    experiment_name = "deeprobotics_m20_stair_clearance_v2_teacher"
+
+    max_iterations = 20000
+
+    save_interval = 5000
