@@ -1753,8 +1753,7 @@ def get_upcoming_step_mask(
     support_back: float = 0.15,
     min_forward_cmd: float = 0.20,
 ) -> torch.Tensor:
-    """Detect upcoming ascending terrain for each wheel."""
-
+    """Detect upcoming ascending or descending terrain for each wheel."""
     asset: Articulation = env.scene[wheel_cfg.name]
     sensor: RayCaster = env.scene[sensor_cfg.name]
 
@@ -1861,27 +1860,66 @@ def get_upcoming_step_mask(
         0.0,
     ).sum(dim=-1) / support_count
 
-    ahead_height = torch.where(
+    # ==================================================
+    # Detect upcoming ascending and descending terrain
+    # ==================================================
+
+    # Highest terrain in the lookahead region.
+    ahead_max_height = torch.where(
         ahead_mask,
         terrain_z,
         -torch.inf,
     ).amax(dim=-1)
 
-    ahead_height = torch.where(
+    # Lowest terrain in the lookahead region.
+    ahead_min_height = torch.where(
+        ahead_mask,
+        terrain_z,
+        torch.inf,
+    ).amin(dim=-1)
+
+    # Handle invalid terrain samples.
+    ahead_max_height = torch.where(
         terrain_valid,
-        ahead_height,
+        ahead_max_height,
         support_height,
     )
 
-    step_height = ahead_height - support_height
-
-    # Activate only for ascending terrain and forward commands.
-    active_mask = (
-        (step_height > min_step_height)
-        & terrain_valid
-        & (command[:, 0] > min_forward_cmd).unsqueeze(-1)
+    ahead_min_height = torch.where(
+        terrain_valid,
+        ahead_min_height,
+        support_height,
     )
 
+    # Positive height differences for ascending and descending.
+    step_up_height = ahead_max_height - support_height
+
+    step_down_height = support_height - ahead_min_height
+
+    # Detect upcoming ascending stairs.
+    ascending_mask = (
+        (step_up_height > min_step_height)
+        & terrain_valid
+    )
+
+    # Detect upcoming descending stairs.
+    descending_mask = (
+        (step_down_height > min_step_height)
+        & terrain_valid
+    )
+
+    # Preserve the original forward-command gate.
+    forward_cmd_mask = (
+        command[:, 0] > min_forward_cmd
+    ).unsqueeze(-1)
+
+    # Relax joint penalties for both ascending and descending.
+    active_mask = (
+        (ascending_mask | descending_mask)
+        & forward_cmd_mask
+    )
+
+    # Preserve the original per-step cache.
     env._step_mask_cache[cache_key] = active_mask
 
     return active_mask
@@ -1905,7 +1943,7 @@ def terrain_adaptive_joint_pos_penalty(
     lateral_half_width: float = 0.10,
     support_back: float = 0.15,
     min_forward_cmd: float = 0.20,
-    stair_penalty_scale: float = 0.0,
+    stair_penalty_scale: float = 0.20,
 ) -> torch.Tensor:
     """Relax joint position penalties before stair traversal."""
 

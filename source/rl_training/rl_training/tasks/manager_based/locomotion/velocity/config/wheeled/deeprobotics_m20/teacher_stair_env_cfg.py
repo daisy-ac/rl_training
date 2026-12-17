@@ -238,5 +238,4 @@ class DeeproboticsM20StairClearanceV3TeacherEnvCfg(
 
             # Retain 20% of the corresponding joint penalty
             # when an upcoming ascending or descending step is detected.
-
-            params["stair_penalty_scale"] = 0.0
+            params["stair_penalty_scale"] = 0.20
