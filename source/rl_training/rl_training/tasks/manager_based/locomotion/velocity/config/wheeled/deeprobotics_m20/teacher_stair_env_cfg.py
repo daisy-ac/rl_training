@@ -188,3 +188,55 @@ class DeeproboticsM20StairClearanceV2TeacherEnvCfg(
         params["lookahead_max"] = 0.30
 
         params["std"] = 0.08
+
+@configclass
+class DeeproboticsM20StairClearanceV3TeacherEnvCfg(
+    DeeproboticsM20StairClearanceV2TeacherEnvCfg
+):
+    """V3: Predictive terrain-adaptive joint penalties."""
+
+    def __post_init__(self):
+        super().__post_init__()
+
+        clearance_params = (
+            self.rewards.terrain_adaptive_wheel_clearance.params
+        )
+
+        # Only modify hip-y and knee position penalties.
+        for term in (
+            self.rewards.hipy_joint_pos_penalty,
+            self.rewards.knee_joint_pos_penalty,
+        ):
+
+            term.func = mdp.terrain_adaptive_joint_pos_penalty
+
+            params = term.params
+
+            # Remove the original absolute terrain-height gate.
+            params.pop("terrain_height_threshold", None)
+            params.pop("high_terrain_penalty_scale", None)
+
+            # Use the large terrain scanner.
+            params["sensor_cfg"] = deepcopy(
+                clearance_params["sensor_cfg"]
+            )
+
+            params["wheel_cfg"] = deepcopy(
+                clearance_params["asset_cfg"]
+            )
+
+            # Keep terrain detection consistent with clearance.
+            for key in (
+                "min_step_height",
+                "lookahead_min",
+                "lookahead_max",
+                "lateral_half_width",
+                "support_back",
+                "min_forward_cmd",
+            ):
+                params[key] = clearance_params[key]
+
+            # Retain 20% of the corresponding joint penalty
+            # when an upcoming ascending or descending step is detected.
+
+            params["stair_penalty_scale"] = 0.0

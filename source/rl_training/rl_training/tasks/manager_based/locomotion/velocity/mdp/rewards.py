@@ -1740,3 +1740,326 @@ def terrain_adaptive_wheel_clearance(
         print("total_reward:   ", to_list(reward[0]))
 
     return reward
+
+def get_upcoming_step_mask(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    wheel_cfg: SceneEntityCfg,
+    sensor_cfg: SceneEntityCfg,
+    min_step_height: float = 0.03,
+    lookahead_min: float = 0.10,
+    lookahead_max: float = 0.30,
+    lateral_half_width: float = 0.10,
+    support_back: float = 0.15,
+    min_forward_cmd: float = 0.20,
+) -> torch.Tensor:
+    """Detect upcoming ascending terrain for each wheel."""
+
+    asset: Articulation = env.scene[wheel_cfg.name]
+    sensor: RayCaster = env.scene[sensor_cfg.name]
+
+    wheel_pos_w = asset.data.body_pos_w[
+        :, wheel_cfg.body_ids, :
+    ]
+
+    ray_hits_w = sensor.data.ray_hits_w
+
+    command = env.command_manager.get_command(
+        command_name
+    )
+
+    # Reuse detection results within the same simulation step.
+    cache_key = (
+        wheel_cfg.name,
+        tuple(wheel_cfg.body_ids),
+        sensor_cfg.name,
+        command_name,
+        min_step_height,
+        lookahead_min,
+        lookahead_max,
+        lateral_half_width,
+        support_back,
+        min_forward_cmd,
+    )
+
+    step = env.common_step_counter
+
+    if getattr(env, "_step_mask_cache_step", None) != step:
+        env._step_mask_cache_step = step
+        env._step_mask_cache = {}
+
+    if cache_key in env._step_mask_cache:
+        return env._step_mask_cache[cache_key]
+
+    # Filter invalid ray hits.
+    valid_rays = torch.isfinite(ray_hits_w).all(dim=-1)
+
+    safe_ray_hits_w = torch.where(
+        valid_rays.unsqueeze(-1),
+        ray_hits_w,
+        torch.zeros_like(ray_hits_w),
+    )
+
+    # Transform terrain points into the robot yaw frame.
+    robot_yaw = yaw_quat(asset.data.root_quat_w)
+
+    num_envs = wheel_pos_w.shape[0]
+    num_wheels = wheel_pos_w.shape[1]
+    num_rays = ray_hits_w.shape[1]
+
+    relative_pos_w = (
+        safe_ray_hits_w.unsqueeze(1)
+        - wheel_pos_w.unsqueeze(2)
+    )
+
+    expanded_quat = robot_yaw[:, None, None, :].expand(
+        num_envs,
+        num_wheels,
+        num_rays,
+        4,
+    )
+
+    relative_pos_b = quat_apply_inverse(
+        expanded_quat.reshape(-1, 4),
+        relative_pos_w.reshape(-1, 3),
+    ).reshape(num_envs, num_wheels, num_rays, 3)
+
+    dx = relative_pos_b[..., 0]
+    dy = relative_pos_b[..., 1]
+
+    terrain_z = safe_ray_hits_w[:, None, :, 2]
+    valid = valid_rays[:, None, :]
+
+    # Define support and lookahead regions.
+    lateral_mask = torch.abs(dy) <= lateral_half_width
+
+    support_mask = (
+        (dx >= -support_back)
+        & (dx <= 0.0)
+        & lateral_mask
+        & valid
+    )
+
+    ahead_mask = (
+        (dx >= lookahead_min)
+        & (dx <= lookahead_max)
+        & lateral_mask
+        & valid
+    )
+
+    terrain_valid = (
+        support_mask.any(dim=-1)
+        & ahead_mask.any(dim=-1)
+    )
+
+    # Estimate support and upcoming terrain heights.
+    support_count = support_mask.sum(dim=-1).clamp(min=1)
+
+    support_height = torch.where(
+        support_mask,
+        terrain_z,
+        0.0,
+    ).sum(dim=-1) / support_count
+
+    ahead_height = torch.where(
+        ahead_mask,
+        terrain_z,
+        -torch.inf,
+    ).amax(dim=-1)
+
+    ahead_height = torch.where(
+        terrain_valid,
+        ahead_height,
+        support_height,
+    )
+
+    step_height = ahead_height - support_height
+
+    # Activate only for ascending terrain and forward commands.
+    active_mask = (
+        (step_height > min_step_height)
+        & terrain_valid
+        & (command[:, 0] > min_forward_cmd).unsqueeze(-1)
+    )
+
+    env._step_mask_cache[cache_key] = active_mask
+
+    return active_mask
+
+def terrain_adaptive_joint_pos_penalty(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    asset_cfg: SceneEntityCfg,
+    stand_still_scale: float,
+    velocity_threshold: float,
+    command_threshold: float,
+    wheel_cfg: SceneEntityCfg,
+    sensor_cfg: SceneEntityCfg,
+    ang_cmd_threshold: float = 0.1,
+    y_cmd_threshold: float = 0.1,
+    xy_norm_max: float = 0.1,
+    xz_norm_max: float = 0.1,
+    min_step_height: float = 0.03,
+    lookahead_min: float = 0.10,
+    lookahead_max: float = 0.30,
+    lateral_half_width: float = 0.10,
+    support_back: float = 0.15,
+    min_forward_cmd: float = 0.20,
+    stair_penalty_scale: float = 0.0,
+) -> torch.Tensor:
+    """Relax joint position penalties before stair traversal."""
+
+    asset: Articulation = env.scene[asset_cfg.name]
+
+    # ==================================================
+    # 1. Detect upcoming stairs for each wheel
+    # ==================================================
+
+    active_mask = get_upcoming_step_mask(
+        env=env,
+        command_name=command_name,
+        wheel_cfg=wheel_cfg,
+        sensor_cfg=sensor_cfg,
+        min_step_height=min_step_height,
+        lookahead_min=lookahead_min,
+        lookahead_max=lookahead_max,
+        lateral_half_width=lateral_half_width,
+        support_back=support_back,
+        min_forward_cmd=min_forward_cmd,
+    )
+
+    # ==================================================
+    # 2. Match each joint to its corresponding wheel
+    # ==================================================
+
+    cache_name = "_terrain_joint_wheel_mapping"
+
+    if not hasattr(env, cache_name):
+        setattr(env, cache_name, {})
+
+    mapping_cache = getattr(env, cache_name)
+
+    mapping_key = (
+        asset_cfg.name,
+        tuple(asset_cfg.joint_ids),
+        tuple(wheel_cfg.body_ids),
+    )
+
+    if mapping_key not in mapping_cache:
+
+        joint_names = [
+            asset.joint_names[i]
+            for i in asset_cfg.joint_ids
+        ]
+
+        wheel_names = [
+            asset.body_names[i]
+            for i in wheel_cfg.body_ids
+        ]
+
+        wheel_prefixes = [
+            name.split("_")[0]
+            for name in wheel_names
+        ]
+
+        mapping = []
+
+        for joint_name in joint_names:
+
+            prefix = joint_name.split("_")[0]
+
+            matches = [
+                i for i, p in enumerate(wheel_prefixes)
+                if p == prefix
+            ]
+
+            if len(matches) != 1:
+                raise ValueError(
+                    f"Cannot match joint {joint_name} "
+                    f"to wheels {wheel_names}"
+                )
+
+            mapping.append(matches[0])
+
+        mapping_cache[mapping_key] = torch.tensor(
+            mapping,
+            dtype=torch.long,
+            device=env.device,
+        )
+
+    joint_to_wheel = mapping_cache[mapping_key]
+
+    joint_active_mask = active_mask[:, joint_to_wheel]
+
+    # ==================================================
+    # 3. Terrain-adaptive joint penalty scale
+    # ==================================================
+
+    joint_error = (
+        asset.data.joint_pos[:, asset_cfg.joint_ids]
+        - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    )
+
+    penalty_scale = torch.where(
+        joint_active_mask,
+        torch.full_like(joint_error, stair_penalty_scale),
+        torch.ones_like(joint_error),
+    )
+
+    running_reward = torch.linalg.norm(
+        joint_error * penalty_scale,
+        dim=1,
+    )
+
+    # ==================================================
+    # 4. Preserve original standing penalty
+    # ==================================================
+
+    cmd = env.command_manager.get_command(command_name)
+
+    cmd_norm = torch.linalg.norm(cmd, dim=1)
+
+    body_vel = torch.linalg.norm(
+        asset.data.root_lin_vel_b[:, :2],
+        dim=1,
+    )
+
+    reward = torch.where(
+        torch.logical_or(
+            cmd_norm > command_threshold,
+            body_vel > velocity_threshold,
+        ),
+        running_reward,
+        stand_still_scale * running_reward,
+    )
+
+    # ==================================================
+    # 5. Preserve original turning and side-motion gates
+    # ==================================================
+
+    gate_turn = (
+        (torch.abs(cmd[:, 2]) > ang_cmd_threshold)
+        & (
+            torch.linalg.norm(cmd[:, :2], dim=1)
+            < xy_norm_max
+        )
+    )
+
+    gate_side = (
+        (torch.abs(cmd[:, 1]) > y_cmd_threshold)
+        & (
+            torch.linalg.norm(
+                torch.stack(
+                    (cmd[:, 0], cmd[:, 2]),
+                    dim=1,
+                ),
+                dim=1,
+            ) < xz_norm_max
+        )
+    )
+
+    disable_gate = gate_turn | gate_side
+
+    reward = reward * (~disable_gate).float()
+
+    return reward

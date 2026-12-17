@@ -91,3 +91,19 @@ gym.register(
         ),
     },
 )
+
+gym.register(
+    id="Rough-Deeprobotics-M20-Stair-Clearance-V3-Teacher-v0",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.teacher_stair_env_cfg:"
+            "DeeproboticsM20StairClearanceV3TeacherEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg:"
+            "DeeproboticsM20StairClearanceV3TeacherPPORunnerCfg"
+        ),
+    },
+)
